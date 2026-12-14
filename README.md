@@ -65,6 +65,8 @@ capture [prefix]
 reset
 ```
 
+See [examples/control_demo.py](examples/control_demo.py) for a dependency-free Python example driving poses, actions, yaw sweeps, and captures over either `OXR_NULL_PIPE` or `OXR_NULL_CONTROL`.
+
 ## Building
 
 Requires CMake 3.21+ and Visual Studio (MSVC) on Windows:
