@@ -1,0 +1,3 @@
+LIBRARY openxr_null_runtime
+EXPORTS
+    xrNegotiateLoaderRuntimeInterface

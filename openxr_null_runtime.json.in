@@ -1,0 +1,7 @@
+{
+    "file_format_version": "1.0.0",
+    "runtime": {
+        "name": "OpenXR Null Runtime",
+        "library_path": "./openxr_null_runtime.dll"
+    }
+}

@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        arch: [x64, Win32]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build/${{ matrix.arch }} -A ${{ matrix.arch }}
+      - name: Build
+        run: cmake --build build/${{ matrix.arch }} --config Release
+      - name: Test
+        run: ctest --test-dir build/${{ matrix.arch }} -C Release --output-on-failure
