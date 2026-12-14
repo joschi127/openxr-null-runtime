@@ -12,7 +12,10 @@ English.
 ## Skills
 
 Reusable multi-step agent workflows live under `.agents/skills/<name>/SKILL.md` (English names and
-contents).
+contents). For developing new features or fixes, prefer running the `autonomous-session` workflow
+(`.agents/skills/autonomous-session/SKILL.md`): run a technical pre-check, align scope and approvals
+once upfront, then execute autonomously and report results, assumptions, and follow-up questions at
+the end.
 
 ## Build, test, and packaging
 
