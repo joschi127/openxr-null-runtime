@@ -11,6 +11,12 @@ Examples:
     # Run a smooth yaw sweep and capture frames along the way:
     python examples/control_demo.py --pipe \\\\.\\pipe\\openxr_null --sweep --steps 8 --capture
 
+    # Walk forward with a vector2 action for 2 seconds:
+    python examples/control_demo.py --pipe \\\\.\\pipe\\openxr_null --walk --action thumbstick --duration 2.0
+
+    # Press a boolean button/trigger action (e.g. trigger or button_a) once:
+    python examples/control_demo.py --pipe \\\\.\\pipe\\openxr_null --press trigger
+
     # Send a single command via a control file:
     python examples/control_demo.py --file C:\\temp\\oxr_ctrl.txt --send "capture shot1"
 """
@@ -102,6 +108,45 @@ def run_sweep(
     send_commands(["head reset"], pipe_name, file_path)
 
 
+def run_walk(
+    pipe_name: str,
+    file_path: str,
+    action_name: str,
+    x: float,
+    y: float,
+    duration: float,
+    capture: bool,
+) -> None:
+    print(f"Walking via '{action_name}' ({x:.2f}, {y:.2f}) for {duration:.2f}s...")
+    cmds = [f"action vec2 {action_name} {x:.3f} {y:.3f}"]
+    if capture:
+        cmds.append("capture walk_start")
+    send_commands(cmds, pipe_name, file_path)
+    time.sleep(max(0.05, duration))
+    stop_cmds = [f"action vec2 {action_name} 0.0 0.0"]
+    if capture:
+        stop_cmds.append("capture walk_end")
+    send_commands(stop_cmds, pipe_name, file_path)
+    print("Walk complete.")
+
+
+def run_press(
+    pipe_name: str,
+    file_path: str,
+    action_name: str,
+    hold: float,
+    capture: bool,
+) -> None:
+    print(f"Pressing '{action_name}' for {hold:.2f}s...")
+    cmds = [f"action bool {action_name} 1"]
+    if capture:
+        cmds.append(f"capture press_{action_name}")
+    send_commands(cmds, pipe_name, file_path)
+    time.sleep(max(0.05, hold))
+    send_commands([f"action bool {action_name} 0"], pipe_name, file_path)
+    print("Released.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Send pose, action, and capture commands to openxr-null-runtime."
@@ -111,6 +156,12 @@ def main() -> int:
     target.add_argument("--file", help="Control file path (OXR_NULL_CONTROL)")
     parser.add_argument("--send", action="append", help="Raw command line to send (repeatable)")
     parser.add_argument("--sweep", action="store_true", help="Run a yaw sweep instead of the basic demo")
+    parser.add_argument("--walk", action="store_true", help="Hold a vec2 stick action to walk, then release")
+    parser.add_argument("--press", metavar="ACTION", help="Press and release a boolean action once (e.g. trigger, a_button)")
+    parser.add_argument("--action", default="thumbstick", help="Action name for --walk (default: thumbstick)")
+    parser.add_argument("--dir", nargs=2, type=float, metavar=("X", "Y"), default=[0.0, 1.0], help="Stick X Y for --walk (default: 0 1)")
+    parser.add_argument("--duration", type=float, default=1.5, help="Hold duration in seconds for --walk (default: 1.5)")
+    parser.add_argument("--hold", type=float, default=0.15, help="Hold duration in seconds for --press (default: 0.15)")
     parser.add_argument("--start-yaw", type=float, default=-30.0, help="Sweep start yaw in degrees")
     parser.add_argument("--end-yaw", type=float, default=30.0, help="Sweep end yaw in degrees")
     parser.add_argument("--steps", type=int, default=7, help="Number of sweep steps")
@@ -122,6 +173,24 @@ def main() -> int:
     try:
         if args.send:
             send_commands(args.send, args.pipe or "", args.file or "")
+        elif args.walk:
+            run_walk(
+                args.pipe or "",
+                args.file or "",
+                args.action,
+                args.dir[0],
+                args.dir[1],
+                args.duration,
+                args.capture,
+            )
+        elif args.press:
+            run_press(
+                args.pipe or "",
+                args.file or "",
+                args.press,
+                args.hold,
+                args.capture,
+            )
         elif args.sweep:
             run_sweep(
                 args.pipe or "",
