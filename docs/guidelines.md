@@ -1,8 +1,8 @@
 # Project guidelines
 
 Guidelines for everyone working on `openxr-null-runtime`: human contributors and AI coding agents
-alike. Agent entry files (`AGENTS.md`, `CLAUDE.md`, `.junie/guidelines.md`) point here; keep
-project rules in this file.
+alike. Agent entry files (`AGENTS.md`, `CLAUDE.md`, `.junie/guidelines.md`,
+`.github/copilot-instructions.md`) point here; keep project rules in this file.
 
 ## Language
 
