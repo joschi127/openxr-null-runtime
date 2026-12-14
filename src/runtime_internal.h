@@ -33,6 +33,11 @@ namespace oxr_null {
 constexpr XrSystemId kSystemId = 1;
 constexpr uint32_t kMaxImageExtent = 8192;
 constexpr uint32_t kDefaultSwapchainImages = 3;
+constexpr float kDefaultHeadHeight = 1.65f;
+
+struct Quat { float x = 0, y = 0, z = 0, w = 1; };
+struct Vec3 { float x = 0, y = 0, z = 0; };
+struct Pose { Quat q; Vec3 p; };
 
 struct Settings {
   uint32_t width = 2292;
@@ -47,6 +52,10 @@ struct Settings {
   std::string systemName = "OpenXR Null Headset";
   std::string logPath;
   std::string awayPath;
+  std::string controlPath;
+  std::string pipeName;
+  std::string captureDir;
+  uint32_t captureEvery = 0;
 };
 
 Settings readSettings();
@@ -77,6 +86,16 @@ XrResult copyOut(uint32_t capacity, uint32_t* count, T* out, const T* source, ui
   return XR_SUCCESS;
 }
 
+struct ReadbackImage {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t rowPitch = 0;
+  std::vector<uint8_t> rgba;
+};
+
+bool writePngFile(const std::string& path, uint32_t width, uint32_t height,
+    const uint8_t* rgba, uint32_t rowPitch);
+
 class IGraphicsBackend {
 public:
   virtual ~IGraphicsBackend() = default;
@@ -92,7 +111,32 @@ public:
       uint32_t count,
       XrSwapchainImageBaseHeader* out) const = 0;
   virtual void destroySwapchainImage(void* handle) = 0;
+  virtual bool readbackSwapchainImage(
+      void* handle, uint32_t arrayIndex, uint32_t width, uint32_t height,
+      int64_t format, ReadbackImage& out) {
+    (void)handle; (void)arrayIndex; (void)width; (void)height; (void)format; (void)out;
+    return false;
+  }
 };
+
+// Runtime control channel (file + optional named pipe) for dynamic poses, actions, and captures.
+struct ActionSnapshot {
+  bool boolValue = false;
+  float floatValue = 0.0f;
+  XrVector2f vec2Value = { 0.0f, 0.0f };
+  bool isActive = true;
+  bool changedSinceLastSync = false;
+  XrTime lastChangeTime = 0;
+};
+
+void controlStart(const Settings& s);
+void controlStop();
+void controlPoll();
+Pose controlHeadPose();
+Pose controlHandPose(int hand);  // 0 = left, 1 = right
+void controlSyncActions(XrTime syncTime);
+ActionSnapshot controlGetActionState(const std::string& actionName);
+bool controlPopCaptureRequest(std::string& outPrefix);
 
 bool selectDxgiAdapterLuid(LUID& outLuid, std::string& outName);
 

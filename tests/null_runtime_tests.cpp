@@ -125,6 +125,13 @@ int main(int argc, char** argv) {
   auto pCreateRefSpace = getProc<PFN_xrCreateReferenceSpace>(gipa, XR_NULL_HANDLE, "xrCreateReferenceSpace");
   auto pDestroySpace = getProc<PFN_xrDestroySpace>(gipa, XR_NULL_HANDLE, "xrDestroySpace");
   auto pLocateViews = getProc<PFN_xrLocateViews>(gipa, XR_NULL_HANDLE, "xrLocateViews");
+  auto pCreateActionSet = getProc<PFN_xrCreateActionSet>(gipa, XR_NULL_HANDLE, "xrCreateActionSet");
+  auto pCreateAction = getProc<PFN_xrCreateAction>(gipa, XR_NULL_HANDLE, "xrCreateAction");
+  auto pAttachActionSets = getProc<PFN_xrAttachSessionActionSets>(gipa, XR_NULL_HANDLE, "xrAttachSessionActionSets");
+  auto pSyncActions = getProc<PFN_xrSyncActions>(gipa, XR_NULL_HANDLE, "xrSyncActions");
+  auto pGetBool = getProc<PFN_xrGetActionStateBoolean>(gipa, XR_NULL_HANDLE, "xrGetActionStateBoolean");
+  auto pGetFloat = getProc<PFN_xrGetActionStateFloat>(gipa, XR_NULL_HANDLE, "xrGetActionStateFloat");
+  auto pGetVec2 = getProc<PFN_xrGetActionStateVector2f>(gipa, XR_NULL_HANDLE, "xrGetActionStateVector2f");
   auto pEnumFormats = getProc<PFN_xrEnumerateSwapchainFormats>(gipa, XR_NULL_HANDLE, "xrEnumerateSwapchainFormats");
   auto pCreateSwapchain = getProc<PFN_xrCreateSwapchain>(gipa, XR_NULL_HANDLE, "xrCreateSwapchain");
   auto pDestroySwapchain = getProc<PFN_xrDestroySwapchain>(gipa, XR_NULL_HANDLE, "xrDestroySwapchain");
@@ -487,6 +494,212 @@ int main(int argc, char** argv) {
   require(pEndSession(hSession) == XR_SUCCESS, "end headless session");
   require(pDestroySession(hSession) == XR_SUCCESS, "destroy headless session");
   require(pDestroyInstance(instance) == XR_SUCCESS, "destroy headless instance");
+
+  // 6. Dynamic input control (file + named pipe) & D3D12 PNG frame readback test
+  std::string ctrlFile = std::string(tempDir) + "oxr_null_test_ctrl.txt";
+  std::string capDir = std::string(tempDir) + "oxr_null_test_captures";
+  std::string pipeName = "\\\\.\\pipe\\oxr_null_test_pipe";
+  DeleteFileA(ctrlFile.c_str());
+  {
+    FILE* cf = std::fopen(ctrlFile.c_str(), "w");
+    if (cf) {
+      std::fputs("head pos 0.5 1.8 -0.25\n", cf);
+      std::fputs("head rot 90 0 0\n", cf);
+      std::fputs("action bool fire 1\n", cf);
+      std::fputs("action float grip 0.75\n", cf);
+      std::fputs("action vec2 stick 0.5 -0.25\n", cf);
+      std::fclose(cf);
+    }
+  }
+  SetEnvironmentVariableA("OXR_NULL_CONTROL", ctrlFile.c_str());
+  SetEnvironmentVariableA("OXR_NULL_PIPE", pipeName.c_str());
+  SetEnvironmentVariableA("OXR_NULL_CAPTURE_DIR", capDir.c_str());
+  SetEnvironmentVariableA("OXR_NULL_CAPTURE_EVERY", "0");
+
+  const char* ctrlExts[] = { XR_KHR_D3D12_ENABLE_EXTENSION_NAME };
+  ici.enabledExtensionCount = 1;
+  ici.enabledExtensionNames = ctrlExts;
+  require(pCreateInstance(&ici, &instance) == XR_SUCCESS, "create control+capture D3D12 instance");
+
+  if (createTestD3D12Device(&d3d12Device, &d3d12Queue)) {
+    XrGraphicsBindingD3D12KHR binding{ XR_TYPE_GRAPHICS_BINDING_D3D12_KHR };
+    binding.device = d3d12Device;
+    binding.queue = d3d12Queue;
+    XrSessionCreateInfo sci{ XR_TYPE_SESSION_CREATE_INFO };
+    sci.next = &binding;
+    sci.systemId = systemId;
+    XrSession session = XR_NULL_HANDLE;
+    require(pCreateSession(instance, &sci, &session) == XR_SUCCESS, "create control D3D12 session");
+
+    XrActionSetCreateInfo asci{ XR_TYPE_ACTION_SET_CREATE_INFO };
+    std::strcpy(asci.actionSetName, "gameplay");
+    std::strcpy(asci.localizedActionSetName, "Gameplay");
+    XrActionSet actSet = XR_NULL_HANDLE;
+    require(pCreateActionSet(instance, &asci, &actSet) == XR_SUCCESS, "create action set");
+
+    auto makeAct = [&](const char* name, XrActionType type) {
+      XrActionCreateInfo aci{ XR_TYPE_ACTION_CREATE_INFO };
+      std::strcpy(aci.actionName, name);
+      std::strcpy(aci.localizedActionName, name);
+      aci.actionType = type;
+      XrAction a = XR_NULL_HANDLE;
+      require(pCreateAction(actSet, &aci, &a) == XR_SUCCESS, name);
+      return a;
+    };
+    XrAction aFire = makeAct("fire", XR_ACTION_TYPE_BOOLEAN_INPUT);
+    XrAction aGrip = makeAct("grip", XR_ACTION_TYPE_FLOAT_INPUT);
+    XrAction aStick = makeAct("stick", XR_ACTION_TYPE_VECTOR2F_INPUT);
+
+    XrSessionActionSetsAttachInfo asai{ XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO };
+    asai.countActionSets = 1;
+    asai.actionSets = &actSet;
+    require(pAttachActionSets(session, &asai) == XR_SUCCESS, "attach action set");
+
+    XrReferenceSpaceCreateInfo stageInfo{ XR_TYPE_REFERENCE_SPACE_CREATE_INFO };
+    stageInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+    stageInfo.poseInReferenceSpace.orientation.w = 1.0f;
+    XrSpace stageSpace = XR_NULL_HANDLE;
+    require(pCreateRefSpace(session, &stageInfo, &stageSpace) == XR_SUCCESS, "create STAGE space");
+
+    XrSwapchainCreateInfo swci{ XR_TYPE_SWAPCHAIN_CREATE_INFO };
+    swci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    swci.format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    swci.sampleCount = 1;
+    swci.width = 64;
+    swci.height = 64;
+    swci.faceCount = 1;
+    swci.arraySize = 2;
+    swci.mipCount = 1;
+    XrSwapchain sw = XR_NULL_HANDLE;
+    require(pCreateSwapchain(session, &swci, &sw) == XR_SUCCESS, "create 64x64 capture swapchain");
+
+    XrSessionBeginInfo sbi{ XR_TYPE_SESSION_BEGIN_INFO };
+    sbi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    require(pBeginSession(session, &sbi) == XR_SUCCESS, "begin control session");
+
+    // Verify control file actions + head pose
+    XrActiveActionSet activeSet{ actSet, XR_NULL_PATH };
+    XrActionsSyncInfo syncInfo{ XR_TYPE_ACTIONS_SYNC_INFO };
+    syncInfo.countActiveActionSets = 1;
+    syncInfo.activeActionSets = &activeSet;
+    require(pSyncActions(session, &syncInfo) == XR_SUCCESS, "syncActions 1");
+
+    XrActionStateGetInfo gi{ XR_TYPE_ACTION_STATE_GET_INFO };
+    XrActionStateBoolean bState{ XR_TYPE_ACTION_STATE_BOOLEAN };
+    gi.action = aFire;
+    require(pGetBool(session, &gi, &bState) == XR_SUCCESS &&
+        bState.currentState == XR_TRUE && bState.changedSinceLastSync == XR_TRUE,
+        "bool action controlled via file");
+
+    XrActionStateFloat fState{ XR_TYPE_ACTION_STATE_FLOAT };
+    gi.action = aGrip;
+    require(pGetFloat(session, &gi, &fState) == XR_SUCCESS &&
+        std::fabs(fState.currentState - 0.75f) < 1e-4f, "float action controlled via file");
+
+    XrActionStateVector2f vState{ XR_TYPE_ACTION_STATE_VECTOR2F };
+    gi.action = aStick;
+    require(pGetVec2(session, &gi, &vState) == XR_SUCCESS &&
+        std::fabs(vState.currentState.x - 0.5f) < 1e-4f &&
+        std::fabs(vState.currentState.y + 0.25f) < 1e-4f, "vec2 action controlled via file");
+
+    // Second sync without change clears changedSinceLastSync
+    require(pSyncActions(session, &syncInfo) == XR_SUCCESS, "syncActions 2");
+    gi.action = aFire;
+    require(pGetBool(session, &gi, &bState) == XR_SUCCESS &&
+        bState.currentState == XR_TRUE && bState.changedSinceLastSync == XR_FALSE,
+        "changedSinceLastSync clears on next sync");
+
+    // Send head pose + capture command over Named Pipe
+    Sleep(50);
+    HANDLE hPipe = CreateFileA(pipeName.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    require(hPipe != INVALID_HANDLE_VALUE, "connect to control named pipe");
+    if (hPipe != INVALID_HANDLE_VALUE) {
+      const char* msg = "head pos 1.25 1.90 -0.50\ncapture pipe_shot\n";
+      DWORD written = 0;
+      WriteFile(hPipe, msg, static_cast<DWORD>(std::strlen(msg)), &written, nullptr);
+      FlushFileBuffers(hPipe);
+      CloseHandle(hPipe);
+      Sleep(50);
+    }
+
+    XrFrameWaitInfo fwi{ XR_TYPE_FRAME_WAIT_INFO };
+    XrFrameState fs{ XR_TYPE_FRAME_STATE };
+    XrFrameBeginInfo fbi{ XR_TYPE_FRAME_BEGIN_INFO };
+    require(pWaitFrame(session, &fwi, &fs) == XR_SUCCESS, "capture waitFrame");
+    require(pBeginFrame(session, &fbi) == XR_SUCCESS, "capture beginFrame");
+
+    XrViewLocateInfo vli{ XR_TYPE_VIEW_LOCATE_INFO };
+    vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    vli.displayTime = fs.predictedDisplayTime;
+    vli.space = stageSpace;
+    XrViewState vs{ XR_TYPE_VIEW_STATE };
+    XrView views[2] = { { XR_TYPE_VIEW }, { XR_TYPE_VIEW } };
+    uint32_t located = 0;
+    require(pLocateViews(session, &vli, &vs, 2, &located, views) == XR_SUCCESS, "locateViews after pipe");
+    const float midX = 0.5f * (views[0].pose.position.x + views[1].pose.position.x);
+    const float midY = 0.5f * (views[0].pose.position.y + views[1].pose.position.y);
+    require(std::fabs(midX - 1.25f) < 1e-3f && std::fabs(midY - 1.90f) < 1e-3f,
+        "head pose updated via named pipe");
+
+    uint32_t idx = 0;
+    XrSwapchainImageAcquireInfo ai{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+    XrSwapchainImageWaitInfo wi{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+    wi.timeout = XR_INFINITE_DURATION;
+    XrSwapchainImageReleaseInfo ri{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+    require(pAcquire(sw, &ai, &idx) == XR_SUCCESS, "capture acquire");
+    require(pWaitImg(sw, &wi) == XR_SUCCESS, "capture wait");
+    require(pRelease(sw, &ri) == XR_SUCCESS, "capture release");
+
+    XrCompositionLayerProjectionView projViews[2] = {
+      { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW },
+      { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW },
+    };
+    for (int e = 0; e < 2; ++e) {
+      projViews[e].pose = views[e].pose;
+      projViews[e].fov = views[e].fov;
+      projViews[e].subImage.swapchain = sw;
+      projViews[e].subImage.imageRect = { { 0, 0 }, { 64, 64 } };
+      projViews[e].subImage.imageArrayIndex = e;
+    }
+    XrCompositionLayerProjection proj{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
+    proj.space = stageSpace;
+    proj.viewCount = 2;
+    proj.views = projViews;
+    const XrCompositionLayerBaseHeader* layerPtr = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&proj);
+    XrFrameEndInfo fei{ XR_TYPE_FRAME_END_INFO };
+    fei.displayTime = fs.predictedDisplayTime;
+    fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    fei.layerCount = 1;
+    fei.layers = &layerPtr;
+    require(pEndFrame(session, &fei) == XR_SUCCESS, "capture endFrame");
+
+    // Verify valid PNG files were written for both eyes
+    const unsigned char kPngSig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+    for (int e = 0; e < 2; ++e) {
+      std::string pngPath = capDir + "\\pipe_shot_f000001_eye" + std::to_string(e) + ".png";
+      FILE* pf = std::fopen(pngPath.c_str(), "rb");
+      unsigned char hdr[8] = {};
+      bool validPng = pf && std::fread(hdr, 1, 8, pf) == 8 && std::memcmp(hdr, kPngSig, 8) == 0;
+      if (pf) std::fclose(pf);
+      require(validPng, e == 0 ? "D3D12 eye0 PNG captured" : "D3D12 eye1 PNG captured");
+      DeleteFileA(pngPath.c_str());
+    }
+
+    require(pDestroySwapchain(sw) == XR_SUCCESS, "destroy capture swapchain");
+    require(pDestroySpace(stageSpace) == XR_SUCCESS, "destroy stage space");
+    require(pEndSession(session) == XR_SUCCESS, "end control session");
+    require(pDestroySession(session) == XR_SUCCESS, "destroy control session");
+    d3d12Queue->Release();
+    d3d12Device->Release();
+  }
+
+  DeleteFileA(ctrlFile.c_str());
+  RemoveDirectoryA(capDir.c_str());
+  SetEnvironmentVariableA("OXR_NULL_CONTROL", nullptr);
+  SetEnvironmentVariableA("OXR_NULL_PIPE", nullptr);
+  SetEnvironmentVariableA("OXR_NULL_CAPTURE_DIR", nullptr);
+  SetEnvironmentVariableA("OXR_NULL_CAPTURE_EVERY", nullptr);
+  require(pDestroyInstance(instance) == XR_SUCCESS, "destroy control instance");
 
   FreeLibrary(mod);
 

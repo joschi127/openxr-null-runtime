@@ -20,10 +20,6 @@ namespace {
 
 // ---------------------------------------------------------------- pose math
 
-struct Quat { float x = 0, y = 0, z = 0, w = 1; };
-struct Vec3 { float x = 0, y = 0, z = 0; };
-struct Pose { Quat q; Vec3 p; };
-
 Quat mul(const Quat& a, const Quat& b) {
   return {
     a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
@@ -71,10 +67,7 @@ XrPosef toXr(const Pose& p) {
   return x;
 }
 
-constexpr float kHeadHeight = 1.65f;
-const Pose kHeadPose  = { {}, { 0.0f, kHeadHeight, 0.0f } };
-const Pose kLeftHand  = { {}, { -0.2f, 1.1f, -0.3f } };
-const Pose kRightHand = { {}, {  0.2f, 1.1f, -0.3f } };
+constexpr float kHeadHeight = kDefaultHeadHeight;
 
 // ---------------------------------------------------------------- runtime objects
 
@@ -99,6 +92,7 @@ struct Swapchain {
   std::vector<void*> images;
   uint32_t next = 0;
   std::deque<uint32_t> acquired;
+  uint32_t lastReleasedIndex = 0;
   bool waited = false;
   bool released = false;
 };
@@ -310,9 +304,11 @@ Pose spacePose(const Space* space) {
   Pose base;
   if (space->kind == SpaceKind::Reference) {
     if (space->reference == XR_REFERENCE_SPACE_TYPE_VIEW)
-      base = kHeadPose;
+      base = controlHeadPose();
   } else {
-    base = space->hand == 0 ? kLeftHand : space->hand == 1 ? kRightHand : kHeadPose;
+    base = (space->hand == 0 || space->hand == 1)
+        ? controlHandPose(space->hand)
+        : controlHeadPose();
   }
   return compose(base, space->offset);
 }
@@ -473,6 +469,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrCreateInstance(const XrInstanceCreateInfo* info
   *out = toXrHandle<XrInstance>(g_instance);
 
   const Settings& s = activeSettings();
+  controlStart(s);
   logLine("instance for '%s': eyes %ux%u, %.1f Hz%s, max layers %u, ipd %.1f mm",
       info->applicationInfo.applicationName, s.width, s.height, s.rate,
       s.rate > 0.0 ? "" : " (unpaced)", s.layers, s.ipdMeters * 1000.0f);
@@ -492,6 +489,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrDestroyInstance(XrInstance instance) {
     delete space;
   g_spaces.clear();
 
+  controlStop();
   delete i;
   g_instance = nullptr;
   logLine("instance destroyed");
@@ -501,7 +499,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrDestroyInstance(XrInstance instance) {
 XRAPI_ATTR XrResult XRAPI_CALL xrGetInstanceProperties(XrInstance, XrInstanceProperties* properties) {
   if (!properties)
     return XR_ERROR_VALIDATION_FAILURE;
-  properties->runtimeVersion = XR_MAKE_VERSION(0, 2, 0);
+  properties->runtimeVersion = XR_MAKE_VERSION(0, 3, 0);
   std::snprintf(properties->runtimeName, XR_MAX_RUNTIME_NAME_SIZE, "%s", "OpenXR Null Runtime");
   return XR_SUCCESS;
 }
@@ -1051,12 +1049,14 @@ XRAPI_ATTR XrResult XRAPI_CALL xrLocateViews(
   if (capacity < 2)
     return XR_ERROR_SIZE_INSUFFICIENT;
 
+  controlPoll();
   const Settings& cfg = activeSettings();
   const float halfIpd = cfg.ipdMeters * 0.5f;
+  const Pose head = controlHeadPose();
   Pose toBase = inverse(spacePose(base));
 
   for (uint32_t i = 0; i < 2; ++i) {
-    Pose eye = compose(kHeadPose, { {}, { i ? halfIpd : -halfIpd, 0.0f, 0.0f } });
+    Pose eye = compose(head, { {}, { i ? halfIpd : -halfIpd, 0.0f, 0.0f } });
     views[i].type = XR_TYPE_VIEW;
     views[i].next = nullptr;
     views[i].pose = toXr(compose(toBase, eye));
@@ -1165,43 +1165,67 @@ XRAPI_ATTR XrResult XRAPI_CALL xrSyncActions(XrSession session, const XrActionsS
   Session* s = fromXrHandle<Session>(session);
   if (!s || !g_instance || g_instance->session != s)
     return XR_ERROR_HANDLE_INVALID;
-  return lostResult(s);
+  if (XrResult lost = lostResult(s); lost != XR_SUCCESS)
+    return lost;
+  controlSyncActions(nowNs());
+  return XR_SUCCESS;
+}
+
+Action* liveAction(XrAction handle) {
+  if (!g_instance) return nullptr;
+  Action* a = fromXrHandle<Action>(handle);
+  for (const auto& up : g_instance->actions) {
+    if (up.get() == a) return a;
+  }
+  return nullptr;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL xrGetActionStateBoolean(
-    XrSession, const XrActionStateGetInfo*, XrActionStateBoolean* state) {
-  if (!state) return XR_ERROR_VALIDATION_FAILURE;
-  state->currentState = XR_FALSE;
-  state->changedSinceLastSync = XR_FALSE;
-  state->lastChangeTime = 0;
-  state->isActive = XR_TRUE;
+    XrSession, const XrActionStateGetInfo* info, XrActionStateBoolean* state) {
+  if (!info || !state) return XR_ERROR_VALIDATION_FAILURE;
+  std::lock_guard<std::recursive_mutex> lock(g_mutex);
+  Action* a = liveAction(info->action);
+  ActionSnapshot snap = a ? controlGetActionState(a->name) : ActionSnapshot{};
+  state->currentState = snap.boolValue ? XR_TRUE : XR_FALSE;
+  state->changedSinceLastSync = snap.changedSinceLastSync ? XR_TRUE : XR_FALSE;
+  state->lastChangeTime = snap.lastChangeTime;
+  state->isActive = snap.isActive ? XR_TRUE : XR_FALSE;
   return XR_SUCCESS;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL xrGetActionStateFloat(
-    XrSession, const XrActionStateGetInfo*, XrActionStateFloat* state) {
-  if (!state) return XR_ERROR_VALIDATION_FAILURE;
-  state->currentState = 0.0f;
-  state->changedSinceLastSync = XR_FALSE;
-  state->lastChangeTime = 0;
-  state->isActive = XR_TRUE;
+    XrSession, const XrActionStateGetInfo* info, XrActionStateFloat* state) {
+  if (!info || !state) return XR_ERROR_VALIDATION_FAILURE;
+  std::lock_guard<std::recursive_mutex> lock(g_mutex);
+  Action* a = liveAction(info->action);
+  ActionSnapshot snap = a ? controlGetActionState(a->name) : ActionSnapshot{};
+  state->currentState = snap.floatValue;
+  state->changedSinceLastSync = snap.changedSinceLastSync ? XR_TRUE : XR_FALSE;
+  state->lastChangeTime = snap.lastChangeTime;
+  state->isActive = snap.isActive ? XR_TRUE : XR_FALSE;
   return XR_SUCCESS;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL xrGetActionStateVector2f(
-    XrSession, const XrActionStateGetInfo*, XrActionStateVector2f* state) {
-  if (!state) return XR_ERROR_VALIDATION_FAILURE;
-  state->currentState = { 0.0f, 0.0f };
-  state->changedSinceLastSync = XR_FALSE;
-  state->lastChangeTime = 0;
-  state->isActive = XR_TRUE;
+    XrSession, const XrActionStateGetInfo* info, XrActionStateVector2f* state) {
+  if (!info || !state) return XR_ERROR_VALIDATION_FAILURE;
+  std::lock_guard<std::recursive_mutex> lock(g_mutex);
+  Action* a = liveAction(info->action);
+  ActionSnapshot snap = a ? controlGetActionState(a->name) : ActionSnapshot{};
+  state->currentState = snap.vec2Value;
+  state->changedSinceLastSync = snap.changedSinceLastSync ? XR_TRUE : XR_FALSE;
+  state->lastChangeTime = snap.lastChangeTime;
+  state->isActive = snap.isActive ? XR_TRUE : XR_FALSE;
   return XR_SUCCESS;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL xrGetActionStatePose(
-    XrSession, const XrActionStateGetInfo*, XrActionStatePose* state) {
-  if (!state) return XR_ERROR_VALIDATION_FAILURE;
-  state->isActive = XR_TRUE;
+    XrSession, const XrActionStateGetInfo* info, XrActionStatePose* state) {
+  if (!info || !state) return XR_ERROR_VALIDATION_FAILURE;
+  std::lock_guard<std::recursive_mutex> lock(g_mutex);
+  Action* a = liveAction(info->action);
+  ActionSnapshot snap = a ? controlGetActionState(a->name) : ActionSnapshot{};
+  state->isActive = snap.isActive ? XR_TRUE : XR_FALSE;
   return XR_SUCCESS;
 }
 
@@ -1335,6 +1359,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrReleaseSwapchainImage(
   if (!chain->waited)
     return XR_ERROR_CALL_ORDER_INVALID;
 
+  chain->lastReleasedIndex = chain->acquired.front();
   chain->acquired.pop_front();
   chain->waited = false;
   chain->released = true;
@@ -1451,6 +1476,8 @@ XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession session, const XrFrameEndInf
   }
 
   bool projection = false;
+  const XrCompositionLayerProjection* firstProjection = nullptr;
+  const XrCompositionLayerQuad* firstQuad = nullptr;
   for (uint32_t i = 0; i < info->layerCount; ++i) {
     const XrCompositionLayerBaseHeader* layer = info->layers[i];
     if (!layer)
@@ -1483,6 +1510,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession session, const XrFrameEndInf
           }
         }
       }
+      if (!firstProjection) firstProjection = p;
       projection = true;
     } else if (layer->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
       auto* q = reinterpret_cast<const XrCompositionLayerQuad*>(layer);
@@ -1491,6 +1519,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession session, const XrFrameEndInf
         return XR_ERROR_HANDLE_INVALID;
       if (!chain->released)
         return XR_ERROR_LAYER_INVALID;
+      if (!firstQuad) firstQuad = q;
     } else {
       return XR_ERROR_LAYER_INVALID;
     }
@@ -1504,6 +1533,43 @@ XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession session, const XrFrameEndInf
   s->layerSum += info->layerCount;
   s->layerMax = std::max(s->layerMax, info->layerCount);
   s->noProjection += projection ? 0 : 1;
+
+  controlPoll();
+  const Settings& cfg = activeSettings();
+  std::string capturePrefix;
+  bool shouldCapture = controlPopCaptureRequest(capturePrefix);
+  if (!shouldCapture && !cfg.captureDir.empty() && cfg.captureEvery > 0 &&
+      (s->framesTotal % cfg.captureEvery) == 0) {
+    capturePrefix = "auto";
+    shouldCapture = true;
+  }
+  if (shouldCapture && !cfg.captureDir.empty() && s->backend) {
+    auto saveSwapchain = [&](Swapchain* chain, uint32_t arrayIndex, const char* suffix) {
+      if (!chain || chain->lastReleasedIndex >= chain->images.size()) return;
+      ReadbackImage rb;
+      if (s->backend->readbackSwapchainImage(chain->images[chain->lastReleasedIndex],
+              arrayIndex, chain->width, chain->height, chain->format, rb)) {
+        char fname[512];
+        std::snprintf(fname, sizeof(fname), "%s\\%s_f%06llu_%s.png",
+            cfg.captureDir.c_str(), capturePrefix.c_str(),
+            static_cast<unsigned long long>(s->framesTotal), suffix);
+        if (writePngFile(fname, rb.width, rb.height, rb.rgba.data(), rb.rowPitch)) {
+          logLine("captured %s (%ux%u)", fname, rb.width, rb.height);
+        }
+      }
+    };
+    if (firstProjection) {
+      for (uint32_t v = 0; v < 2; ++v) {
+        Swapchain* chain = liveSwapchain(firstProjection->views[v].subImage.swapchain);
+        saveSwapchain(chain, firstProjection->views[v].subImage.imageArrayIndex,
+            v == 0 ? "eye0" : "eye1");
+      }
+    } else if (firstQuad) {
+      Swapchain* chain = liveSwapchain(firstQuad->subImage.swapchain);
+      saveSwapchain(chain, firstQuad->subImage.imageArrayIndex, "quad");
+    }
+  }
+
   logWindow(s, nowNs());
   return XR_SUCCESS;
 }

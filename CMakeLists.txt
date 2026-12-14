@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(openxr-null-runtime VERSION 0.2.0 LANGUAGES CXX)
+project(openxr-null-runtime VERSION 0.3.0 LANGUAGES CXX)
 
 if (NOT WIN32)
   message(FATAL_ERROR "openxr-null-runtime currently targets Windows (x64 and x86).")
@@ -9,8 +9,15 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if (MSVC)
+  # Link the CRT statically so release binaries run without a separate VC++ Redistributable.
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 add_library(openxr_null_runtime SHARED
   src/runtime_config.cpp
+  src/runtime_control.cpp
+  src/image_writer.cpp
   src/runtime_core.cpp
   src/backend_d3d12.cpp
   src/backend_d3d11.cpp
@@ -24,7 +31,7 @@ target_include_directories(openxr_null_runtime PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/external/vulkan/include
 )
 
-target_link_libraries(openxr_null_runtime PRIVATE dxgi d3d12 d3d11)
+target_link_libraries(openxr_null_runtime PRIVATE dxgi d3d12 d3d11 windowscodecs ole32)
 
 if (MSVC)
   target_compile_options(openxr_null_runtime PRIVATE /W4 /EHsc /permissive- /utf-8)

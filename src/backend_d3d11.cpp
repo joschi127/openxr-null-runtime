@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 
 namespace oxr_null {
 
@@ -28,6 +29,17 @@ bool isDepthFormat(DXGI_FORMAT fmt) {
 bool isSrgbFormat(DXGI_FORMAT fmt) {
   return fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
          fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
+bool isBgra8Format(DXGI_FORMAT fmt) {
+  return fmt == DXGI_FORMAT_B8G8R8A8_UNORM ||
+         fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
+bool isRgbaOrBgra8Format(DXGI_FORMAT fmt) {
+  return fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
+         fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+         isBgra8Format(fmt);
 }
 
 class D3D11Backend final : public IGraphicsBackend {
@@ -92,9 +104,7 @@ public:
       ID3D11Texture2D* texture = nullptr;
       HRESULT hr = device_->CreateTexture2D(&desc, nullptr, &texture);
       if (FAILED(hr) || !texture) {
-        for (void* h : outHandles) {
-          destroySwapchainImage(h);
-        }
+        for (void* h : outHandles) destroySwapchainImage(h);
         outHandles.clear();
         logLine("D3D11 CreateTexture2D failed hr=0x%08lX (%ux%u fmt=%lld array=%u)",
             static_cast<unsigned long>(hr), info.width, info.height,
@@ -124,6 +134,76 @@ public:
     if (handle) {
       static_cast<ID3D11Texture2D*>(handle)->Release();
     }
+  }
+
+  bool readbackSwapchainImage(
+      void* handle, uint32_t arrayIndex, uint32_t width, uint32_t height,
+      int64_t format, ReadbackImage& out) override {
+    auto* src = static_cast<ID3D11Texture2D*>(handle);
+    const DXGI_FORMAT fmt = static_cast<DXGI_FORMAT>(format);
+    if (!src || !isRgbaOrBgra8Format(fmt) || width == 0 || height == 0)
+      return false;
+
+    D3D11_TEXTURE2D_DESC srcDesc{};
+    src->GetDesc(&srcDesc);
+    if (arrayIndex >= srcDesc.ArraySize)
+      return false;
+
+    D3D11_TEXTURE2D_DESC stageDesc{};
+    stageDesc.Width = width;
+    stageDesc.Height = height;
+    stageDesc.MipLevels = 1;
+    stageDesc.ArraySize = 1;
+    stageDesc.Format = fmt;
+    stageDesc.SampleDesc.Count = 1;
+    stageDesc.Usage = D3D11_USAGE_STAGING;
+    stageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    ID3D11Texture2D* staging = nullptr;
+    if (FAILED(device_->CreateTexture2D(&stageDesc, nullptr, &staging)) || !staging)
+      return false;
+
+    ID3D11DeviceContext* ctx = nullptr;
+    device_->GetImmediateContext(&ctx);
+    if (!ctx) {
+      staging->Release();
+      return false;
+    }
+
+    const UINT srcSubresource = D3D11CalcSubresource(0, arrayIndex, std::max(srcDesc.MipLevels, 1u));
+    ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, src, srcSubresource, nullptr);
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    bool ok = false;
+    if (SUCCEEDED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+      out.width = width;
+      out.height = height;
+      out.rowPitch = width * 4;
+      out.rgba.resize(static_cast<size_t>(out.rowPitch) * height);
+
+      const bool swizzle = isBgra8Format(fmt);
+      const auto* srcBytes = static_cast<const uint8_t*>(mapped.pData);
+      for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t* sRow = srcBytes + static_cast<size_t>(y) * mapped.RowPitch;
+        uint8_t* dRow = out.rgba.data() + static_cast<size_t>(y) * out.rowPitch;
+        if (!swizzle) {
+          std::memcpy(dRow, sRow, out.rowPitch);
+        } else {
+          for (uint32_t x = 0; x < width; ++x) {
+            dRow[x * 4 + 0] = sRow[x * 4 + 2];
+            dRow[x * 4 + 1] = sRow[x * 4 + 1];
+            dRow[x * 4 + 2] = sRow[x * 4 + 0];
+            dRow[x * 4 + 3] = sRow[x * 4 + 3];
+          }
+        }
+      }
+      ctx->Unmap(staging, 0);
+      ok = true;
+    }
+
+    ctx->Release();
+    staging->Release();
+    return ok;
   }
 
 private:

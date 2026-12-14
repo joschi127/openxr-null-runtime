@@ -89,6 +89,17 @@ Settings readSettings() {
 
   s.logPath = getEnv("OXR_NULL_LOG");
   s.awayPath = getEnv("OXR_NULL_AWAY");
+  s.controlPath = getEnv("OXR_NULL_CONTROL");
+  s.pipeName = getEnv("OXR_NULL_PIPE");
+  s.captureDir = getEnv("OXR_NULL_CAPTURE_DIR");
+
+  std::string captureEvery = getEnv("OXR_NULL_CAPTURE_EVERY");
+  if (!captureEvery.empty()) {
+    int n = std::atoi(captureEvery.c_str());
+    if (n > 0) {
+      s.captureEvery = static_cast<uint32_t>(n);
+    }
+  }
   return s;
 }
 

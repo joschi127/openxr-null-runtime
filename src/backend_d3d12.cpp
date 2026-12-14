@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 
 namespace oxr_null {
 
@@ -30,17 +31,32 @@ bool isSrgbFormat(DXGI_FORMAT fmt) {
          fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
 }
 
+bool isBgra8Format(DXGI_FORMAT fmt) {
+  return fmt == DXGI_FORMAT_B8G8R8A8_UNORM ||
+         fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
+bool isRgbaOrBgra8Format(DXGI_FORMAT fmt) {
+  return fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
+         fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+         isBgra8Format(fmt);
+}
+
 class D3D12Backend final : public IGraphicsBackend {
 public:
-  explicit D3D12Backend(ID3D12Device* device) : device_(device) {
+  D3D12Backend(ID3D12Device* device, ID3D12CommandQueue* queue)
+      : device_(device), queue_(queue) {
     device_->AddRef();
+    queue_->AddRef();
   }
 
   ~D3D12Backend() override {
-    if (device_) {
-      device_->Release();
-      device_ = nullptr;
-    }
+    if (fenceEvent_) CloseHandle(fenceEvent_);
+    if (fence_) fence_->Release();
+    if (cmdList_) cmdList_->Release();
+    if (cmdAlloc_) cmdAlloc_->Release();
+    if (queue_) queue_->Release();
+    if (device_) device_->Release();
   }
 
   const char* name() const override { return "D3D12"; }
@@ -99,9 +115,7 @@ public:
           &heap, D3D12_HEAP_FLAG_NONE, &desc, initialState, nullptr,
           __uuidof(ID3D12Resource), reinterpret_cast<void**>(&resource));
       if (FAILED(hr) || !resource) {
-        for (void* h : outHandles) {
-          destroySwapchainImage(h);
-        }
+        for (void* h : outHandles) destroySwapchainImage(h);
         outHandles.clear();
         logLine("D3D12 CreateCommittedResource failed hr=0x%08lX (%ux%u fmt=%lld array=%u)",
             static_cast<unsigned long>(hr), info.width, info.height,
@@ -133,8 +147,178 @@ public:
     }
   }
 
+  bool readbackSwapchainImage(
+      void* handle, uint32_t arrayIndex, uint32_t width, uint32_t height,
+      int64_t format, ReadbackImage& out) override {
+    auto* src = static_cast<ID3D12Resource*>(handle);
+    const DXGI_FORMAT fmt = static_cast<DXGI_FORMAT>(format);
+    if (!src || !isRgbaOrBgra8Format(fmt) || width == 0 || height == 0)
+      return false;
+
+    if (!ensureReadbackObjects())
+      return false;
+
+    D3D12_RESOURCE_DESC srcDesc = src->GetDesc();
+    if (arrayIndex >= srcDesc.DepthOrArraySize)
+      return false;
+
+    const UINT subresource = arrayIndex * std::max<UINT>(srcDesc.MipLevels, 1u);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT numRows = 0;
+    UINT64 rowSizeInBytes = 0;
+    UINT64 totalBytes = 0;
+    device_->GetCopyableFootprints(&srcDesc, subresource, 1, 0,
+        &footprint, &numRows, &rowSizeInBytes, &totalBytes);
+    if (totalBytes == 0)
+      return false;
+
+    D3D12_HEAP_PROPERTIES rbHeap{};
+    rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rbDesc{};
+    rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rbDesc.Width = totalBytes;
+    rbDesc.Height = 1;
+    rbDesc.DepthOrArraySize = 1;
+    rbDesc.MipLevels = 1;
+    rbDesc.Format = DXGI_FORMAT_UNKNOWN;
+    rbDesc.SampleDesc.Count = 1;
+    rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    ID3D12Resource* readbackBuf = nullptr;
+    if (FAILED(device_->CreateCommittedResource(
+            &rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc, D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&readbackBuf))) ||
+        !readbackBuf) {
+      return false;
+    }
+
+    if (FAILED(cmdAlloc_->Reset()) || FAILED(cmdList_->Reset(cmdAlloc_, nullptr))) {
+      readbackBuf->Release();
+      return false;
+    }
+
+    const D3D12_RESOURCE_STATES restState =
+        (srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            ? D3D12_RESOURCE_STATE_RENDER_TARGET
+            : D3D12_RESOURCE_STATE_COMMON;
+
+    D3D12_RESOURCE_BARRIER toCopy{};
+    toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    toCopy.Transition.pResource = src;
+    toCopy.Transition.Subresource = subresource;
+    toCopy.Transition.StateBefore = restState;
+    toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    cmdList_->ResourceBarrier(1, &toCopy);
+
+    D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+    dstLoc.pResource = readbackBuf;
+    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dstLoc.PlacedFootprint = footprint;
+
+    D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+    srcLoc.pResource = src;
+    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    srcLoc.SubresourceIndex = subresource;
+
+    cmdList_->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+    D3D12_RESOURCE_BARRIER toRest = toCopy;
+    toRest.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    toRest.Transition.StateAfter = restState;
+    cmdList_->ResourceBarrier(1, &toRest);
+
+    if (FAILED(cmdList_->Close())) {
+      readbackBuf->Release();
+      return false;
+    }
+
+    ID3D12CommandList* lists[] = { cmdList_ };
+    queue_->ExecuteCommandLists(1, lists);
+
+    const uint64_t waitVal = ++fenceValue_;
+    if (FAILED(queue_->Signal(fence_, waitVal))) {
+      readbackBuf->Release();
+      return false;
+    }
+    if (fence_->GetCompletedValue() < waitVal) {
+      if (FAILED(fence_->SetEventOnCompletion(waitVal, fenceEvent_))) {
+        readbackBuf->Release();
+        return false;
+      }
+      WaitForSingleObject(fenceEvent_, 5000);
+    }
+
+    D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(totalBytes) };
+    void* mapped = nullptr;
+    if (FAILED(readbackBuf->Map(0, &readRange, &mapped)) || !mapped) {
+      readbackBuf->Release();
+      return false;
+    }
+
+    out.width = width;
+    out.height = height;
+    out.rowPitch = width * 4;
+    out.rgba.resize(static_cast<size_t>(out.rowPitch) * height);
+
+    const bool swizzle = isBgra8Format(fmt);
+    const auto* srcBytes = static_cast<const uint8_t*>(mapped) + footprint.Offset;
+    const uint32_t srcPitch = footprint.Footprint.RowPitch;
+    for (uint32_t y = 0; y < height; ++y) {
+      const uint8_t* sRow = srcBytes + static_cast<size_t>(y) * srcPitch;
+      uint8_t* dRow = out.rgba.data() + static_cast<size_t>(y) * out.rowPitch;
+      if (!swizzle) {
+        std::memcpy(dRow, sRow, out.rowPitch);
+      } else {
+        for (uint32_t x = 0; x < width; ++x) {
+          dRow[x * 4 + 0] = sRow[x * 4 + 2];
+          dRow[x * 4 + 1] = sRow[x * 4 + 1];
+          dRow[x * 4 + 2] = sRow[x * 4 + 0];
+          dRow[x * 4 + 3] = sRow[x * 4 + 3];
+        }
+      }
+    }
+
+    D3D12_RANGE writtenRange{ 0, 0 };
+    readbackBuf->Unmap(0, &writtenRange);
+    readbackBuf->Release();
+    return true;
+  }
+
 private:
+  bool ensureReadbackObjects() {
+    if (cmdAlloc_ && cmdList_ && fence_ && fenceEvent_)
+      return true;
+    if (!cmdAlloc_ && FAILED(device_->CreateCommandAllocator(
+            D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+            reinterpret_cast<void**>(&cmdAlloc_)))) {
+      return false;
+    }
+    if (!cmdList_) {
+      if (FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+              cmdAlloc_, nullptr, __uuidof(ID3D12GraphicsCommandList),
+              reinterpret_cast<void**>(&cmdList_)))) {
+        return false;
+      }
+      cmdList_->Close();
+    }
+    if (!fence_ && FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+            __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence_)))) {
+      return false;
+    }
+    if (!fenceEvent_) {
+      fenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      if (!fenceEvent_) return false;
+    }
+    return true;
+  }
+
   ID3D12Device* device_ = nullptr;
+  ID3D12CommandQueue* queue_ = nullptr;
+  ID3D12CommandAllocator* cmdAlloc_ = nullptr;
+  ID3D12GraphicsCommandList* cmdList_ = nullptr;
+  ID3D12Fence* fence_ = nullptr;
+  HANDLE fenceEvent_ = nullptr;
+  uint64_t fenceValue_ = 0;
 };
 
 }  // namespace
@@ -146,7 +330,7 @@ std::unique_ptr<IGraphicsBackend> createD3D12Backend(
     return nullptr;
   }
   outError = XR_SUCCESS;
-  return std::make_unique<D3D12Backend>(binding.device);
+  return std::make_unique<D3D12Backend>(binding.device, binding.queue);
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL xrGetD3D12GraphicsRequirementsKHR(
