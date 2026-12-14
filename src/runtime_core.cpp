@@ -148,8 +148,11 @@ struct Instance {
   bool d3d12Enabled = false;
   bool d3d11Enabled = false;
   bool vulkanEnabled = false;
+  bool vulkan2Enabled = false;
   bool visibilityMaskEnabled = false;
   bool win32TimeEnabled = false;
+  bool compositionLayerDepthEnabled = false;
+  bool mndHeadlessEnabled = false;
 
   std::vector<std::string> paths;
   std::deque<XrEventDataBuffer> events;
@@ -346,13 +349,30 @@ struct ExtensionDesc {
   uint32_t version;
 };
 
+class HeadlessBackend final : public IGraphicsBackend {
+public:
+  const char* name() const override { return "Headless"; }
+  void enumerateFormats(std::vector<int64_t>& out) const override { out.clear(); }
+  bool formatSupported(int64_t) const override { return false; }
+  XrResult createSwapchainImages(const XrSwapchainCreateInfo&, uint32_t, std::vector<void*>&) override {
+    return XR_ERROR_FEATURE_UNSUPPORTED;
+  }
+  XrResult writeSwapchainImages(const std::vector<void*>&, uint32_t, XrSwapchainImageBaseHeader*) const override {
+    return XR_ERROR_FEATURE_UNSUPPORTED;
+  }
+  void destroySwapchainImage(void*) override {}
+};
+
 constexpr ExtensionDesc kSupportedExtensions[] = {
   { XR_KHR_D3D12_ENABLE_EXTENSION_NAME, XR_KHR_D3D12_enable_SPEC_VERSION },
   { XR_KHR_D3D11_ENABLE_EXTENSION_NAME, XR_KHR_D3D11_enable_SPEC_VERSION },
   { XR_KHR_VULKAN_ENABLE_EXTENSION_NAME, XR_KHR_vulkan_enable_SPEC_VERSION },
+  { XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME, XR_KHR_vulkan_enable2_SPEC_VERSION },
+  { XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME, XR_KHR_composition_layer_depth_SPEC_VERSION },
   { XR_KHR_VISIBILITY_MASK_EXTENSION_NAME, XR_KHR_visibility_mask_SPEC_VERSION },
   { XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME,
     XR_KHR_win32_convert_performance_counter_time_SPEC_VERSION },
+  { XR_MND_HEADLESS_EXTENSION_NAME, XR_MND_headless_SPEC_VERSION },
 };
 
 // ---------------------------------------------------------------- instance
@@ -406,8 +426,11 @@ XRAPI_ATTR XrResult XRAPI_CALL xrCreateInstance(const XrInstanceCreateInfo* info
   bool d3d12 = false;
   bool d3d11 = false;
   bool vulkan = false;
+  bool vulkan2 = false;
   bool visMask = false;
   bool win32Time = false;
+  bool depthLayer = false;
+  bool headless = false;
 
   for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
     const char* ext = info->enabledExtensionNames[i];
@@ -416,8 +439,11 @@ XRAPI_ATTR XrResult XRAPI_CALL xrCreateInstance(const XrInstanceCreateInfo* info
     if (!std::strcmp(ext, XR_KHR_D3D12_ENABLE_EXTENSION_NAME)) d3d12 = true;
     else if (!std::strcmp(ext, XR_KHR_D3D11_ENABLE_EXTENSION_NAME)) d3d11 = true;
     else if (!std::strcmp(ext, XR_KHR_VULKAN_ENABLE_EXTENSION_NAME)) vulkan = true;
+    else if (!std::strcmp(ext, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME)) vulkan2 = true;
+    else if (!std::strcmp(ext, XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME)) depthLayer = true;
     else if (!std::strcmp(ext, XR_KHR_VISIBILITY_MASK_EXTENSION_NAME)) visMask = true;
     else if (!std::strcmp(ext, XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME)) win32Time = true;
+    else if (!std::strcmp(ext, XR_MND_HEADLESS_EXTENSION_NAME)) headless = true;
     else return XR_ERROR_EXTENSION_NOT_PRESENT;
   }
 
@@ -439,8 +465,11 @@ XRAPI_ATTR XrResult XRAPI_CALL xrCreateInstance(const XrInstanceCreateInfo* info
   g_instance->d3d12Enabled = d3d12;
   g_instance->d3d11Enabled = d3d11;
   g_instance->vulkanEnabled = vulkan;
+  g_instance->vulkan2Enabled = vulkan2;
   g_instance->visibilityMaskEnabled = visMask;
   g_instance->win32TimeEnabled = win32Time;
+  g_instance->compositionLayerDepthEnabled = depthLayer;
+  g_instance->mndHeadlessEnabled = headless;
   *out = toXrHandle<XrInstance>(g_instance);
 
   const Settings& s = activeSettings();
@@ -472,7 +501,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrDestroyInstance(XrInstance instance) {
 XRAPI_ATTR XrResult XRAPI_CALL xrGetInstanceProperties(XrInstance, XrInstanceProperties* properties) {
   if (!properties)
     return XR_ERROR_VALIDATION_FAILURE;
-  properties->runtimeVersion = XR_MAKE_VERSION(0, 1, 0);
+  properties->runtimeVersion = XR_MAKE_VERSION(0, 2, 0);
   std::snprintf(properties->runtimeName, XR_MAX_RUNTIME_NAME_SIZE, "%s", "OpenXR Null Runtime");
   return XR_SUCCESS;
 }
@@ -761,15 +790,20 @@ XRAPI_ATTR XrResult XRAPI_CALL xrCreateSession(
       break;
     }
     if (next->type == XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR) {
-      if (!i->vulkanEnabled)
+      if (!i->vulkanEnabled && !i->vulkan2Enabled)
         return XR_ERROR_GRAPHICS_DEVICE_INVALID;
       backend = createVulkanBackend(*reinterpret_cast<const XrGraphicsBindingVulkanKHR*>(next), backendErr);
       break;
     }
   }
 
-  if (!backend)
-    return backendErr;
+  if (!backend) {
+    if (i->mndHeadlessEnabled && !info->next) {
+      backend = std::make_unique<HeadlessBackend>();
+    } else {
+      return backendErr;
+    }
+  }
 
   auto session = std::make_unique<Session>();
   session->instance = i;
@@ -1434,6 +1468,20 @@ XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession session, const XrFrameEndInf
           return XR_ERROR_HANDLE_INVALID;
         if (!chain->released)
           return XR_ERROR_LAYER_INVALID;
+        for (auto* next = static_cast<const XrBaseInStructure*>(p->views[v].next); next; next = next->next) {
+          if (next->type == XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR) {
+            if (!g_instance->compositionLayerDepthEnabled)
+              return XR_ERROR_LAYER_INVALID;
+            auto* depth = reinterpret_cast<const XrCompositionLayerDepthInfoKHR*>(next);
+            Swapchain* depthChain = liveSwapchain(depth->subImage.swapchain);
+            if (!depthChain)
+              return XR_ERROR_HANDLE_INVALID;
+            if (!depthChain->released || depth->minDepth > depth->maxDepth ||
+                depth->nearZ <= 0.0f || depth->farZ <= 0.0f) {
+              return XR_ERROR_LAYER_INVALID;
+            }
+          }
+        }
       }
       projection = true;
     } else if (layer->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
@@ -1493,6 +1541,10 @@ const Entry kEntries[] = {
   OXR_ENTRY(xrGetVulkanInstanceExtensionsKHR),
   OXR_ENTRY(xrGetVulkanDeviceExtensionsKHR),
   OXR_ENTRY(xrGetVulkanGraphicsDeviceKHR),
+  OXR_ENTRY(xrCreateVulkanInstanceKHR),
+  OXR_ENTRY(xrCreateVulkanDeviceKHR),
+  OXR_ENTRY(xrGetVulkanGraphicsDevice2KHR),
+  OXR_ENTRY(xrGetVulkanGraphicsRequirements2KHR),
   OXR_ENTRY(xrGetVisibilityMaskKHR),
   OXR_ENTRY(xrConvertWin32PerformanceCounterToTimeKHR),
   OXR_ENTRY(xrConvertTimeToWin32PerformanceCounterKHR),

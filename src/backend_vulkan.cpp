@@ -281,4 +281,65 @@ XRAPI_ATTR XrResult XRAPI_CALL xrGetVulkanGraphicsDeviceKHR(
   return XR_SUCCESS;
 }
 
+XRAPI_ATTR XrResult XRAPI_CALL xrCreateVulkanInstanceKHR(
+    XrInstance, const XrVulkanInstanceCreateInfoKHR* createInfo,
+    VkInstance* vulkanInstance, VkResult* vulkanResult) {
+  if (!createInfo || createInfo->systemId != kSystemId ||
+      !createInfo->vulkanCreateInfo || !vulkanInstance || !vulkanResult) {
+    return XR_ERROR_VALIDATION_FAILURE;
+  }
+  PFN_vkGetInstanceProcAddr gipa = createInfo->pfnGetInstanceProcAddr
+      ? createInfo->pfnGetInstanceProcAddr
+      : vulkanLoader();
+  if (!gipa)
+    return XR_ERROR_RUNTIME_FAILURE;
+
+  auto createInst = reinterpret_cast<PFN_vkCreateInstance>(
+      gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+  if (!createInst)
+    return XR_ERROR_RUNTIME_FAILURE;
+
+  *vulkanResult = createInst(createInfo->vulkanCreateInfo, createInfo->vulkanAllocator, vulkanInstance);
+  return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL xrCreateVulkanDeviceKHR(
+    XrInstance, const XrVulkanDeviceCreateInfoKHR* createInfo,
+    VkDevice* vulkanDevice, VkResult* vulkanResult) {
+  if (!createInfo || createInfo->systemId != kSystemId ||
+      !createInfo->vulkanPhysicalDevice || !createInfo->vulkanCreateInfo ||
+      !vulkanDevice || !vulkanResult) {
+    return XR_ERROR_VALIDATION_FAILURE;
+  }
+  PFN_vkGetInstanceProcAddr gipa = createInfo->pfnGetInstanceProcAddr
+      ? createInfo->pfnGetInstanceProcAddr
+      : vulkanLoader();
+  if (!gipa)
+    return XR_ERROR_RUNTIME_FAILURE;
+
+  auto createDev = reinterpret_cast<PFN_vkCreateDevice>(
+      gipa(VK_NULL_HANDLE, "vkCreateDevice"));
+  if (!createDev)
+    return XR_ERROR_RUNTIME_FAILURE;
+
+  *vulkanResult = createDev(createInfo->vulkanPhysicalDevice, createInfo->vulkanCreateInfo,
+      createInfo->vulkanAllocator, vulkanDevice);
+  return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL xrGetVulkanGraphicsDevice2KHR(
+    XrInstance instance, const XrVulkanGraphicsDeviceGetInfoKHR* getInfo,
+    VkPhysicalDevice* vulkanPhysicalDevice) {
+  if (!getInfo || !vulkanPhysicalDevice)
+    return XR_ERROR_VALIDATION_FAILURE;
+  return xrGetVulkanGraphicsDeviceKHR(instance, getInfo->systemId,
+      getInfo->vulkanInstance, vulkanPhysicalDevice);
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL xrGetVulkanGraphicsRequirements2KHR(
+    XrInstance instance, XrSystemId systemId,
+    XrGraphicsRequirementsVulkan2KHR* graphicsRequirements) {
+  return xrGetVulkanGraphicsRequirementsKHR(instance, systemId, graphicsRequirements);
+}
+
 }  // namespace oxr_null

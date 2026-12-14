@@ -7,8 +7,10 @@ A lightweight, dependency-free headless OpenXR 1.0 runtime for Windows (`x64` an
 - **Graphics APIs:**
   - Direct3D 12 (`XR_KHR_D3D12_enable`, including texture arrays)
   - Direct3D 11 (`XR_KHR_D3D11_enable`, including texture arrays)
-  - Vulkan (`XR_KHR_vulkan_enable`)
+  - Vulkan (`XR_KHR_vulkan_enable` and `XR_KHR_vulkan_enable2`)
+  - Headless without a graphics device (`XR_MND_headless`)
 - **Extensions:**
+  - `XR_KHR_composition_layer_depth`
   - `XR_KHR_visibility_mask`
   - `XR_KHR_win32_convert_performance_counter_time`
 - **Full OpenXR 1.0 session & frame loop:**

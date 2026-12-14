@@ -138,8 +138,8 @@ int main(int argc, char** argv) {
 
   // 1. Advertised extensions
   uint32_t extCount = 0;
-  require(pEnumExts(nullptr, 0, &extCount, nullptr) == XR_SUCCESS && extCount == 5,
-      "five extensions advertised");
+  require(pEnumExts(nullptr, 0, &extCount, nullptr) == XR_SUCCESS && extCount == 8,
+      "eight extensions advertised");
   std::vector<XrExtensionProperties> exts(extCount, XrExtensionProperties{ XR_TYPE_EXTENSION_PROPERTIES });
   require(pEnumExts(nullptr, extCount, &extCount, exts.data()) == XR_SUCCESS, "enumerate extensions");
 
@@ -153,13 +153,14 @@ int main(int argc, char** argv) {
 
   const char* enabledExts[] = {
     XR_KHR_D3D12_ENABLE_EXTENSION_NAME,
+    XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME,
     XR_KHR_VISIBILITY_MASK_EXTENSION_NAME,
     XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME,
   };
   XrInstanceCreateInfo ici{ XR_TYPE_INSTANCE_CREATE_INFO };
   std::strcpy(ici.applicationInfo.applicationName, "null_runtime_tests");
   ici.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-  ici.enabledExtensionCount = 3;
+  ici.enabledExtensionCount = 4;
   ici.enabledExtensionNames = enabledExts;
 
   XrInstance instance = XR_NULL_HANDLE;
@@ -315,6 +316,46 @@ int main(int argc, char** argv) {
     fei.displayTime = fs.predictedDisplayTime;
     require(pEndFrame(session, &fei) == XR_SUCCESS, "endFrame succeeds after release");
 
+    // Depth composition layer validation (XR_KHR_composition_layer_depth)
+    XrSwapchainCreateInfo dswci = swci;
+    dswci.usageFlags = XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    dswci.format = DXGI_FORMAT_D32_FLOAT;
+    XrSwapchain depthSwapchain = XR_NULL_HANDLE;
+    require(pCreateSwapchain(session, &dswci, &depthSwapchain) == XR_SUCCESS, "create D3D12 depth swapchain");
+
+    XrCompositionLayerDepthInfoKHR depthInfo[2] = {
+      { XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR },
+      { XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR },
+    };
+    for (int e = 0; e < 2; ++e) {
+      depthInfo[e].subImage.swapchain = depthSwapchain;
+      depthInfo[e].subImage.imageRect = { { 0, 0 }, { 512, 512 } };
+      depthInfo[e].subImage.imageArrayIndex = e;
+      depthInfo[e].minDepth = 0.0f;
+      depthInfo[e].maxDepth = 1.0f;
+      depthInfo[e].nearZ = 0.1f;
+      depthInfo[e].farZ = 100.0f;
+      projViews[e].next = &depthInfo[e];
+    }
+
+    require(pWaitFrame(session, &fwi, &fs) == XR_SUCCESS, "waitFrame depth unreleased");
+    require(pBeginFrame(session, &fbi) == XR_SUCCESS, "beginFrame depth unreleased");
+    fei.displayTime = fs.predictedDisplayTime;
+    require(pEndFrame(session, &fei) == XR_ERROR_LAYER_INVALID, "unreleased depth swapchain rejected");
+
+    require(pAcquire(depthSwapchain, &ai, &idx) == XR_SUCCESS, "acquire depth image");
+    require(pWaitImg(depthSwapchain, &wi) == XR_SUCCESS, "wait depth image");
+    require(pRelease(depthSwapchain, &ri) == XR_SUCCESS, "release depth image");
+
+    require(pWaitFrame(session, &fwi, &fs) == XR_SUCCESS, "waitFrame depth released");
+    require(pBeginFrame(session, &fbi) == XR_SUCCESS, "beginFrame depth released");
+    fei.displayTime = fs.predictedDisplayTime;
+    require(pEndFrame(session, &fei) == XR_SUCCESS, "endFrame with depth layer succeeds");
+
+    projViews[0].next = nullptr;
+    projViews[1].next = nullptr;
+    require(pDestroySwapchain(depthSwapchain) == XR_SUCCESS, "destroy depth swapchain");
+
     // Layer limit enforcement (configured to 4)
     const XrCompositionLayerBaseHeader* tooMany[5] = { layerPtr, layerPtr, layerPtr, layerPtr, layerPtr };
     require(pWaitFrame(session, &fwi, &fs) == XR_SUCCESS, "waitFrame 3");
@@ -407,6 +448,46 @@ int main(int argc, char** argv) {
   }
 
   require(pDestroyInstance(instance) == XR_SUCCESS, "destroy D3D11 instance");
+
+  // 5. XR_MND_headless + XR_KHR_vulkan_enable2 test (no graphics binding needed)
+  SetEnvironmentVariableA("OXR_NULL_AWAY", nullptr);
+  const char* headlessExts[] = {
+    XR_MND_HEADLESS_EXTENSION_NAME,
+    XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME,
+  };
+  ici.enabledExtensionCount = 2;
+  ici.enabledExtensionNames = headlessExts;
+  require(pCreateInstance(&ici, &instance) == XR_SUCCESS, "create headless + vulkan2 instance");
+
+  auto pGetVkReqs2 = getProc<PFN_xrGetVulkanGraphicsRequirements2KHR>(
+      gipa, instance, "xrGetVulkanGraphicsRequirements2KHR");
+  XrGraphicsRequirementsVulkan2KHR vkReqs2{ XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN2_KHR };
+  require(pGetVkReqs2(instance, systemId, &vkReqs2) == XR_SUCCESS, "vulkan_enable2 requirements");
+
+  XrSessionCreateInfo hsci{ XR_TYPE_SESSION_CREATE_INFO };
+  hsci.systemId = systemId;
+  XrSession hSession = XR_NULL_HANDLE;
+  require(pCreateSession(instance, &hsci, &hSession) == XR_SUCCESS, "create MND_headless session");
+
+  XrSessionBeginInfo hsbi{ XR_TYPE_SESSION_BEGIN_INFO };
+  hsbi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+  require(pBeginSession(hSession, &hsbi) == XR_SUCCESS, "begin headless session");
+
+  XrFrameWaitInfo hfwi{ XR_TYPE_FRAME_WAIT_INFO };
+  XrFrameState hfs{ XR_TYPE_FRAME_STATE };
+  XrFrameBeginInfo hfbi{ XR_TYPE_FRAME_BEGIN_INFO };
+  XrFrameEndInfo hfei{ XR_TYPE_FRAME_END_INFO };
+  hfei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+  hfei.layerCount = 0;
+  require(pWaitFrame(hSession, &hfwi, &hfs) == XR_SUCCESS, "headless waitFrame");
+  require(pBeginFrame(hSession, &hfbi) == XR_SUCCESS, "headless beginFrame");
+  hfei.displayTime = hfs.predictedDisplayTime;
+  require(pEndFrame(hSession, &hfei) == XR_SUCCESS, "headless endFrame (0 layers)");
+
+  require(pEndSession(hSession) == XR_SUCCESS, "end headless session");
+  require(pDestroySession(hSession) == XR_SUCCESS, "destroy headless session");
+  require(pDestroyInstance(instance) == XR_SUCCESS, "destroy headless instance");
+
   FreeLibrary(mod);
 
   if (g_failures == 0) {
