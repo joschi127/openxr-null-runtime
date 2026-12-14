@@ -11,10 +11,19 @@ description: >-
 
 Use this workflow when the maintainer asks for an autonomous work session.
 
-## Phase 1: Bundled upfront alignment
+## Phase 1: Technical pre-check and bundled upfront alignment
 
-Before making changes or triggering side effects, gather all open decisions and
-approvals in **one** concise `ask_question` dialog:
+Before opening the alignment dialog or making changes, run a quick read-only
+**technical pre-check**:
+
+- Inspect the relevant source code, existing backends/extensions, build/test
+  setup, and constraints.
+- Verify technical feasibility, identify concrete implementation paths and
+  trade-offs, and surface any real blockers or ambiguities so the dialog is
+  grounded in facts rather than guesses.
+
+Then gather all open decisions and approvals in **one** concise `ask_question`
+dialog:
 
 1. **Scope & deliverables:** concrete features, fixes, or release tasks.
 2. **Pre-approved side effects:** explicitly confirm which actions are allowed
